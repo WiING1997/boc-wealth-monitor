@@ -59,6 +59,7 @@ jobs:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
 
+          ALWAYS_PUSH_HOURLY: ${{ vars.ALWAYS_PUSH_HOURLY }}
           MAX_LOCKUP_DAYS: ${{ vars.MAX_LOCKUP_DAYS }}
           ONLY_CNY: ${{ vars.ONLY_CNY }}
           ONLY_PUBLIC: ${{ vars.ONLY_PUBLIC }}
