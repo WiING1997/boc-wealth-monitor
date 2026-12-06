@@ -5,6 +5,7 @@
 数据源：
   1. 主源：中国银行官方「投资理财产品查询平台」接口 (e.boc.cn) —— 覆盖中银理财及全部 22 家代销理财公司
   2. 辅源：中银理财官网在售募集期产品接口 (bocwm.cn) —— 补全官网详情直达链接及刚挂网新品
+默认筛选：仅推送锁定期 / 最短持有期 / 开放周期 ≤ 30 天的理财产品（可通过 MAX_LOCKUP_DAYS 环境变量修改或设为 0 取消限制）
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ BOCWM_QUERY_URL = "https://www.bocwm.cn/webApi/cms/product/queryStaticProducts"
 BOCWM_BASE_URL = "https://www.bocwm.cn/html/1"
 
 PERSONAL_SALES_TARGETS = ["YNN", "YYN", "YNY", "YYY"]
+DEFAULT_MAX_LOCKUP_DAYS = 30
 
 CURRENCY_LABELS = {
     "CNY": "人民币(CNY)",
@@ -73,12 +75,24 @@ RISK_RANK_MAP = {
     "R5高风险": 5,
 }
 
+CN_NUM_MAP = {
+    "一": 1, "单": 1, "二": 2, "两": 2, "双": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+    "十一": 11, "十二": 12, "十八": 18, "二十四": 24, "三十六": 36,
+}
+
 
 def now_beijing() -> dt.datetime:
     return dt.datetime.now(BEIJING_TZ)
 
 
-def http_post_json(url: str, payload: dict, extra_headers: Optional[Dict[str, str]] = None, timeout: int = 20, retries: int = 3) -> dict:
+def http_post_json(
+    url: str,
+    payload: dict,
+    extra_headers: Optional[Dict[str, str]] = None,
+    timeout: int = 20,
+    retries: int = 3,
+) -> dict:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -126,7 +140,6 @@ def clean_min_amount(raw_amount: object, currency_code: str) -> str:
     if not text or text == "-1" or text == "不涉及":
         return "详见说明书"
 
-    # 优先提取对私起购金额，例如 "对公：1.00；对私：1.00" -> "1.00"
     m = re.search(r"对私[：:]\s*([0-9]+(?:\.[0-9]+)?)", text)
     num_str = m.group(1) if m else text
     try:
@@ -140,6 +153,15 @@ def clean_min_amount(raw_amount: object, currency_code: str) -> str:
         return f"{fmt_num} ({currency_code})起"
     except ValueError:
         return text
+
+
+def clean_benchmark(raw_bench: Optional[str]) -> str:
+    if not raw_bench:
+        return ""
+    b = raw_bench.strip()
+    if b in ("0", "0%", "0.0%", "0.00%", "-", "无", "不适用"):
+        return ""
+    return b
 
 
 def calc_survival_days(start_str: Optional[str], end_str: Optional[str], term_type: str) -> str:
@@ -157,6 +179,83 @@ def calc_survival_days(start_str: Optional[str], end_str: Optional[str], term_ty
     except ValueError:
         pass
     return term_type or "详见说明书"
+
+
+def extract_lockup_days(
+    name: str,
+    term_raw: str,
+    surv_start: Optional[str] = None,
+    surv_end: Optional[str] = None,
+) -> Tuple[Optional[int], str]:
+    """
+    智能解析产品的实际封闭期 / 最短持有期 / 开放赎回周期（单位：天）。
+    返回 (天数或None, 可读标签)。
+    """
+    finite_days: Optional[int] = None
+    if surv_start and surv_end:
+        try:
+            d1 = dt.date.fromisoformat(surv_start[:10])
+            d2 = dt.date.fromisoformat(surv_end[:10])
+            if d2.year < 2090 and (d2 - d1).days > 0:
+                finite_days = (d2 - d1).days
+        except ValueError:
+            pass
+
+    if term_raw == "封闭" and finite_days is not None:
+        return finite_days, f"封闭 {finite_days}天"
+
+    # 1. 优先识别名称中的明确天数（如 7天持有期、14天、21天、30天最低持有、90天、368天）
+    m_day = re.search(r"(\d+)\s*天", name)
+    if m_day:
+        d = int(m_day.group(1))
+        return d, f"最短持有/周期 {d}天"
+
+    # 2. 识别阿拉伯或中文月数（如 1个月最短持有期、六个月持有期、双月开）
+    m_month_num = re.search(r"(\d+)\s*个月", name)
+    if m_month_num:
+        m = int(m_month_num.group(1))
+        return m * 30, f"最短持有/周期 {m}个月(约{m * 30}天)"
+
+    m_month_cn = re.search(
+        r"(十一|十二|十八|二十四|三十六|[一二两三四五六七八九十单双])\s*个?月(?:持有|最短持有|定开|开|封闭|期)?",
+        name,
+    )
+    if m_month_cn:
+        full_m = m_month_cn.group(0)
+        if "个月" in full_m or any(k in full_m for k in ["持有", "开", "期", "双月", "单月"]):
+            m = CN_NUM_MAP.get(m_month_cn.group(1), 99)
+            return m * 30, f"最短持有/周期 {full_m}(约{m * 30}天)"
+
+    # 3. 排除半年 / 季度 / 年限 / 养老长期产品（注意避开 "2026年" 发行年份字样）
+    if "半年" in name:
+        return 180, "半年期(约180天)"
+    if any(k in name for k in ["季开", "季季", "季度", "季增益", "季享", "每季"]):
+        return 90, "季度周期(约90天)"
+    m_year = re.search(r"(?<!\d)([1-9])\s*年|([一二两三四五])\s*年", name)
+    if m_year:
+        y_str = m_year.group(1) or m_year.group(2)
+        y = int(y_str) if y_str.isdigit() else CN_NUM_MAP.get(y_str, 1)
+        return y * 365, f"{y}年期"
+    if "养老" in name:
+        return 365 * 5, "养老长期"
+
+    # 4. 每日 / 每周 / 双周 / 每月开放特征
+    if term_raw == "每日申赎" or any(
+        k in name for k in ["天天", "天添", "日开", "日日", "日计划", "日添利", "按日开放", "每日开放", "活期", "现金", "钱包", "零钱"]
+    ):
+        return 1, "每日开放(1天可赎)"
+    if "双周" in name:
+        return 14, "双周开放(14天)"
+    if any(k in name for k in ["周周", "周开", "每周", "周享"]):
+        return 7, "每周开放(7天)"
+    if any(k in name for k in ["月月", "月开", "每月", "月享"]):
+        return 30, "每月开放(30天)"
+
+    # 5. 存续期有限天数兜底
+    if finite_days is not None:
+        return finite_days, f"约{finite_days}天"
+
+    return None, "详见说明书"
 
 
 def normalize_risk(risk_raw: Optional[str]) -> Tuple[str, int]:
@@ -183,6 +282,7 @@ def fetch_bocwm_raising_products() -> Tuple[Dict[str, str], List[dict]]:
     items: List[dict] = []
     page_no = 1
     page_size = 100
+    today_str = now_beijing().date().isoformat()
 
     while page_no <= 5:
         payload = {
@@ -218,12 +318,17 @@ def fetch_bocwm_raising_products() -> Tuple[Dict[str, str], List[dict]]:
             if full_url:
                 detail_map[code] = full_url
 
+            name = (row.get("productName") or code).strip()
             risk_label, risk_rank = normalize_risk(row.get("riskLevel"))
             raw_currency = (row.get("currency") or "CNY").strip()
+            term_raw = (row.get("timeLimit") or "认购募集期").strip()
+            lockup_days, lockup_label = extract_lockup_days(name, term_raw, None, None)
+            rel_date = (row.get("releaseDate") or "").strip()
+
             items.append(
                 {
                     "code": code,
-                    "name": (row.get("productName") or code).strip(),
+                    "name": name,
                     "issuer": "中银理财有限责任公司",
                     "issuer_short": "中银理财",
                     "is_boc_self": True,
@@ -233,8 +338,11 @@ def fetch_bocwm_raising_products() -> Tuple[Dict[str, str], List[dict]]:
                     "currency_raw": "CNY" if raw_currency in ("", "人民币元") else raw_currency,
                     "currency_label": CURRENCY_LABELS.get(raw_currency, raw_currency or "人民币(CNY)"),
                     "min_amount": clean_min_amount(row.get("startsPrice"), raw_currency),
-                    "term_display": (row.get("timeLimit") or "认购募集期").strip(),
-                    "sale_start": (row.get("releaseDate") or "").strip(),
+                    "term_display": term_raw,
+                    "lockup_days": lockup_days,
+                    "lockup_label": lockup_label,
+                    "sale_start": rel_date,
+                    "sort_date": rel_date or today_str,
                     "sale_end": "",
                     "fundraising_type": "公募",
                     "qualified_only": False,
@@ -289,6 +397,7 @@ def fetch_eboc_personal_products(bocwm_url_map: Dict[str, str]) -> List[dict]:
             code = (row.get("productCode") or "").strip()
             if not code:
                 continue
+            name = (row.get("productName") or code).strip()
             issuer = (row.get("issuingInstitution") or "").strip()
             issuer_short = shorten_issuer(issuer)
             is_boc_self = ("中银理财" in issuer) or ("中国银行" in issuer)
@@ -301,22 +410,26 @@ def fetch_eboc_personal_products(bocwm_url_map: Dict[str, str]) -> List[dict]:
             surv_start = (row.get("productSurvivalStartTime") or "").strip()
             surv_end = (row.get("productSurvivalEndTime") or "").strip()
             term_raw = (row.get("term") or "").strip()
+            lockup_days, lockup_label = extract_lockup_days(name, term_raw, surv_start, surv_end)
 
             products.append(
                 {
                     "code": code,
-                    "name": (row.get("productName") or code).strip(),
+                    "name": name,
                     "issuer": issuer,
                     "issuer_short": issuer_short,
                     "is_boc_self": is_boc_self,
                     "risk_label": risk_label,
                     "risk_rank": risk_rank,
-                    "benchmark": (row.get("performanceBenchmark") or "").strip(),
+                    "benchmark": clean_benchmark(row.get("performanceBenchmark")),
                     "currency_raw": curr_raw,
                     "currency_label": curr_label,
                     "min_amount": clean_min_amount(row.get("minimumInvestmentAmount"), curr_raw),
                     "term_display": calc_survival_days(surv_start, surv_end, term_raw),
+                    "lockup_days": lockup_days,
+                    "lockup_label": lockup_label,
                     "sale_start": sale_start,
+                    "sort_date": sale_start or "0000-00-00",
                     "sale_end": sale_end,
                     "fundraising_type": (row.get("fundraisingType") or "公募").strip(),
                     "qualified_only": (row.get("onlyQualifiedInvestorsSales") == "是"),
@@ -354,12 +467,23 @@ def collect_all_products() -> List[dict]:
             merged[item["code"]] = item
 
     all_items = list(merged.values())
-    all_items.sort(key=lambda x: (x.get("sale_start") or "0000-00-00", x["code"]), reverse=True)
+    all_items.sort(key=lambda x: (x.get("sort_date") or "0000-00-00", x["code"]), reverse=True)
     return all_items
 
 
+def get_max_lockup_days() -> int:
+    raw = os.getenv("MAX_LOCKUP_DAYS", "").strip()
+    if raw == "":
+        return DEFAULT_MAX_LOCKUP_DAYS
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_MAX_LOCKUP_DAYS
+
+
 def apply_user_filters(products: List[dict]) -> List[dict]:
-    """支持通过环境变量零代码定制筛选规则（默认不过滤，监控全部个人新发理财）。"""
+    """应用筛选规则（默认仅保留锁定期/最短持有期 ≤ 30 天的产品）。"""
+    max_lockup_days = get_max_lockup_days()
     only_cny = os.getenv("ONLY_CNY", "").strip().lower() in ("1", "true", "yes")
     only_public = os.getenv("ONLY_PUBLIC", "").strip().lower() in ("1", "true", "yes")
     only_boc_self = os.getenv("ONLY_BOC_SELF", "").strip().lower() in ("1", "true", "yes")
@@ -371,6 +495,9 @@ def apply_user_filters(products: List[dict]) -> List[dict]:
 
     filtered: List[dict] = []
     for p in products:
+        if max_lockup_days > 0:
+            if p["lockup_days"] is None or p["lockup_days"] > max_lockup_days:
+                continue
         if only_cny and p["currency_raw"] not in ("CNY", "RMB"):
             continue
         if only_public and (p["fundraising_type"] == "私募" or p["qualified_only"]):
@@ -389,9 +516,7 @@ def apply_user_filters(products: List[dict]) -> List[dict]:
 
 
 def group_share_classes(products: List[dict]) -> List[dict]:
-    """
-    将同一只产品的 A/B/C 等多份额合并为一张展示卡片，避免同一产品刷屏。
-    """
+    """将同一只产品的 A/B/C 等多份额合并为一张展示卡片，避免同一产品刷屏。"""
     grouped: OrderedDict[Tuple[str, str, str], dict] = OrderedDict()
     for p in products:
         key = (p["name"], p["issuer_short"], p["sale_start"])
@@ -414,28 +539,32 @@ def group_share_classes(products: List[dict]) -> List[dict]:
 def render_wechat_markdown(products: List[dict], is_initial: bool = False, is_test: bool = False) -> Tuple[str, str]:
     now_str = now_beijing().strftime("%Y-%m-%d %H:%M")
     grouped = group_share_classes(products)
+    max_lockup = get_max_lockup_days()
+    filter_desc = f"锁定期/最短持有期 ≤ {max_lockup} 天" if max_lockup > 0 else "全期限产品"
 
     self_count = sum(1 for g in grouped if g["is_boc_self"])
     agency_count = len(grouped) - self_count
 
     if is_initial:
-        title = f"🎉 中行理财新品订阅已启动（附最新上架 {len(grouped)} 款预览）"
+        title = f"🎉 中行短期理财(≤{max_lockup}天)订阅已启动（最新 {len(grouped)} 款）" if max_lockup > 0 else f"🎉 中行理财新品订阅已启动（附最新 {len(grouped)} 款预览）"
         intro = (
             f"> ⏰ **初始化时间**：{now_str} (北京时间)\n"
-            f"> ✅ 已建立全量基线快照，此后**每小时自动巡检**，一旦中国银行上架新个人理财产品将第一时间推送到微信。\n"
-            f"> 📋 以下为当前最新上架/即将开售的 **{len(grouped)}** 款产品预览（中银自营 {self_count} 款 · 代销 {agency_count} 款）："
+            f"> 🔍 **当前筛选**：**{filter_desc}**\n"
+            f"> ✅ 已建立基线快照，此后每小时自动巡检并推送符合条件的新上架产品（中银自营 {self_count} 款 · 代销 {agency_count} 款）："
         )
     elif is_test:
-        title = f"🔔 [测试推送] 中国银行最新理财产品一览（{len(grouped)} 款）"
+        title = f"🔔 [测试推送] 中行短期理财(≤{max_lockup}天)最新 {len(grouped)} 款" if max_lockup > 0 else f"🔔 [测试推送] 中国银行最新理财产品一览（{len(grouped)} 款）"
         intro = (
             f"> ⏰ **测试时间**：{now_str} (北京时间)\n"
-            f"> 📌 当前微信推送通道工作正常！以下展示最新上架的 **{len(grouped)}** 款个人理财产品："
+            f"> 🔍 **当前筛选**：**{filter_desc}**\n"
+            f"> 📌 以下展示当前最新上架且符合期限要求的 **{len(grouped)}** 款个人理财产品："
         )
     else:
-        title = f"📢 中国银行新上 {len(grouped)} 款个人理财产品提醒"
+        title = f"📢 中行新上 {len(grouped)} 款短期理财(≤{max_lockup}天)" if max_lockup > 0 else f"📢 中国银行新上 {len(grouped)} 款个人理财产品提醒"
         intro = (
             f"> ⏰ **发现时间**：{now_str} (北京时间)\n"
-            f"> 🆕 本次巡检新发现 **{len(grouped)}** 款产品（共 {len(products)} 个份额：中银自营 {self_count} 款 · 合作代销 {agency_count} 款）"
+            f"> 🔍 **筛选条件**：**{filter_desc}**\n"
+            f"> 🆕 本次新发现 **{len(grouped)}** 款符合条件的产品（共 {len(products)} 个份额：中银自营 {self_count} 款 · 合作代销 {agency_count} 款）"
         )
 
     cards: List[str] = [intro]
@@ -443,19 +572,19 @@ def render_wechat_markdown(products: List[dict], is_initial: bool = False, is_te
         tag = "🔴 中银自营" if g["is_boc_self"] else f"🔵 中行代销 · {g['issuer_short']}"
         private_badge = " · `私募/合格投资者`" if (g["fundraising_type"] == "私募" or g["qualified_only"]) else ""
         codes_str = " / ".join(f"`{c}`" for c in g["codes"])
-        bench_str = " / ".join(g["benchmarks"]) if g["benchmarks"] else "以产品说明书为准"
+        bench_str = " / ".join(g["benchmarks"]) if g["benchmarks"] else "以说明书/实时七日年化为准"
 
-        sale_period = g["sale_start"] or "近期上架"
+        sale_period = g["sale_start"] or "新发认购募集期"
         if g["sale_end"] and g["sale_end"] < "2090-01-01":
             sale_period = f"{sale_period} 至 {g['sale_end']}"
 
         lines = [
             f"### {idx}. {g['name']}",
             f"- **类型机构**：{tag}{private_badge}",
-            f"- **业绩基准**：**{bench_str}**",
+            f"- **锁定期限**：**{g['lockup_label']}**（{g['term_display']}）",
+            f"- **业绩基准**：{bench_str}",
             f"- **风险与起点**：{g['risk_label']} ｜ {g['min_amount']} ｜ {g['currency_label']}",
-            f"- **期限形态**：{g['term_display']}",
-            f"- **认购/销售期**：{sale_period}",
+            f"- **开售日期**：{sale_period}",
             f"- **产品代码**：{codes_str}",
         ]
         if g.get("detail_url"):
@@ -487,7 +616,6 @@ def save_state(path: Path, seen_codes: Dict[str, str], active_codes: set[str]) -
     today = now_beijing().date()
     cutoff = (today - dt.timedelta(days=365)).isoformat()
 
-    # 保留所有当前仍在售的代码 + 最近 365 天内见过的代码，防止文件无限膨胀且避免接口抖动误报
     pruned: Dict[str, str] = {}
     for code in sorted(seen_codes.keys()):
         first_seen = seen_codes[code]
@@ -535,33 +663,43 @@ def main() -> int:
     filtered_products = apply_user_filters(all_products)
     active_codes = {p["code"] for p in all_products}
     today_str = now_beijing().date().isoformat()
+    max_lockup = get_max_lockup_days()
 
-    print(f"[统计] 全量在售个人理财 {len(all_products)} 款，符合当前筛选条件 {len(filtered_products)} 款。")
+    print(
+        f"[统计] 全量在售个人理财 {len(all_products)} 款，"
+        f"符合当前筛选条件(最大锁定期={max_lockup if max_lockup > 0 else '不限'}天) {len(filtered_products)} 款。"
+    )
 
     is_initial_run = not initialized
     new_products = [p for p in filtered_products if p["code"] not in seen_codes]
 
-    # 决定本次要推送的产品列表
     push_items: List[dict] = []
     is_test_mode = False
     if is_initial_run:
-        # 首次初始化：选取最新上架的前 N 款展示（按合并份额后计），避免一次性推送上千条历史存量产品
         grouped_preview = group_share_classes(filtered_products)[: args.preview_count]
         preview_codes = {c for g in grouped_preview for c in g["codes"]}
         push_items = [p for p in filtered_products if p["code"] in preview_codes]
         print(f"[初始化] 首次运行，已捕获 {len(all_products)} 款存量产品作为基线，将推送最新 {len(grouped_preview)} 款预览。")
     elif new_products:
         push_items = new_products
-        print(f"[发现新品] 检测到 {len(new_products)} 个全新产品份额上架！")
+        print(f"[发现新品] 检测到 {len(new_products)} 个符合条件的全新产品份额上架！")
     elif args.force_test_push:
         is_test_mode = True
         grouped_preview = group_share_classes(filtered_products)[: args.preview_count]
         preview_codes = {c for g in grouped_preview for c in g["codes"]}
         push_items = [p for p in filtered_products if p["code"] in preview_codes]
-        print(f"[测试推送] 当前无新增产品，按参数强制推送最新 {len(grouped_preview)} 款产品。")
+        print(f"[测试推送] 当前无新增产品，按参数强制推送最新 {len(grouped_preview)} 款符合条件的产品。")
     else:
-        print("[无新增] 本小时内未发现新上架个人理财产品，无需打扰。")
-        write_github_output(should_commit=False, new_count=0)
+        print("[无新增] 本小时内未发现符合筛选条件的新上架个人理财产品，无需打扰。")
+        # 即使新上架的是不满足 30 天条件的长周期产品，也静默记入已读状态，避免后续改配置时历史老品误报
+        unrecorded_all = [p for p in all_products if p["code"] not in seen_codes]
+        if unrecorded_all:
+            for p in unrecorded_all:
+                seen_codes[p["code"]] = today_str
+            save_state(state_path, seen_codes, active_codes)
+            write_github_output(should_commit=True, new_count=len(unrecorded_all))
+        else:
+            write_github_output(should_commit=False, new_count=0)
         return 0
 
     title, md_body = render_wechat_markdown(
@@ -611,7 +749,6 @@ def main() -> int:
         write_github_output(should_commit=False, new_count=0)
         return 1
 
-    # 推送成功后，将全量当前在售及符合条件的新品写入状态文件
     state_changed = False
     if is_initial_run or new_products:
         for p in all_products:

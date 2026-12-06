@@ -50,7 +50,8 @@ jobs:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
 
-          # 可选筛选条件（如需启用，可在 Actions -> Variables 中添加对应变量，默认留空即监控全部个人理财新品）
+          # 筛选条件（已默认开启仅推送 ≤30 天短期理财；如需修改可在 Actions -> Variables 中覆盖）
+          MAX_LOCKUP_DAYS: ${{ vars.MAX_LOCKUP_DAYS }}
           ONLY_CNY: ${{ vars.ONLY_CNY }}
           ONLY_PUBLIC: ${{ vars.ONLY_PUBLIC }}
           ONLY_BOC_SELF: ${{ vars.ONLY_BOC_SELF }}
