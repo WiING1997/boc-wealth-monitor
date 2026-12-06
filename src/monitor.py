@@ -587,10 +587,13 @@ def main() -> int:
     channels = get_configured_channels()
     if not channels:
         print(
-            "[错误] 未检测到任何微信推送配置！请在环境变量或 GitHub Secrets 中至少配置以下任一项：\n"
-            "  - PUSHPLUS_TOKEN     (PushPlus 微信推送)\n"
-            "  - SERVERCHAN_SENDKEY (Server酱 微信推送)\n"
-            "  - WECOM_WEBHOOK_URL  (企业微信群机器人 Webhook)",
+            "[错误] 未检测到任何微信推送配置！请在环境变量或 GitHub Secrets 中至少配置以下任一方案：\n"
+            "  - WXPUSHER_SPT                      (WxPusher 极简推送 SPT_xxx)\n"
+            "  - WXPUSHER_APP_TOKEN + WXPUSHER_UIDS (WxPusher 标准应用推送)\n"
+            "  - WXPUSH_URL + WXPUSH_TOKEN         (开源自建 wxpush / Cloudflare Worker)\n"
+            "  - PUSHPLUS_TOKEN                    (PushPlus 微信推送)\n"
+            "  - SERVERCHAN_SENDKEY                (Server酱 微信推送)\n"
+            "  - WECOM_WEBHOOK_URL                 (企业微信群机器人 Webhook)",
             file=sys.stderr,
         )
         write_github_output(should_commit=False, new_count=0)

@@ -12,8 +12,8 @@
 2. **关键投资要素一目了然**
    - 推送卡片直接展示：**产品名称、自营/代销标签、业绩比较基准、风险等级（R1–R5）、起购金额与币种、封闭/开放期限（自动折算存续天数）、认购起止日期、产品代码**。
    - 同一产品的 A/B/C 多份额自动合并展示，避免刷屏。
-3. **三大微信推送通道即插即用**
-   - 原生支持 **PushPlus（推荐个人微信）**、**Server酱（Turbo / Server酱³）**、**企业微信群机器人 Webhook**，配置任意一个即可（也可同时配置多个）。
+3. **多微信推送通道即插即用**
+   - 原生支持 **WxPusher（极简 SPT 免建应用模式 / 标准应用模式）**、**开源自建 wxpush（Cloudflare Workers 等）**、**PushPlus**、**Server酱（Turbo / Server酱³）**、**企业微信群机器人 Webhook**，配置任意一个即可（也可同时配置多个）。
 4. **防刷屏与防漏报设计**
    - **首次运行**：自动记录当前全量存量产品（约 1,700+ 款）作为基线，仅推送 **1 条启动成功通知 + 最新上架的 8 款产品预览**，绝不轰炸历史老产品。
    - **后续每小时运行**：仅当检测到新上架 `productCode` 时才推送微信并自动提交更新 `data/seen_products.json`；无新品时静默跳过、不产生多余 Git 提交；若推送偶发失败则保留未读状态，下一小时自动重试。
@@ -22,13 +22,16 @@
 
 ## 🚀 三步快速上线指南
 
-### 第一步：获取微信推送密钥（三选一即可）
+### 第一步：获取微信推送密钥（任选其一即可）
 
-| 推送渠道 | 适用场景 | 获取步骤 | 记下需要填写的 Secret 名称 |
+| 推送渠道 | 适用场景 | 获取步骤 | 需要填写的 GitHub Secret 名称 |
 | :--- | :--- | :--- | :--- |
-| **PushPlus**（最简单，推荐） | 个人微信直接收公众号卡片 | 微信扫码登录 [pushplus.plus](https://www.pushplus.plus/) → 点击「一对一推送」复制你的 **Token** | `PUSHPLUS_TOKEN` |
-| **Server酱** | 个人微信 / 服务号或企业微信应用 | 登录 [sct.ftqq.com](https://sct.ftqq.com/) → 复制 **SendKey** | `SERVERCHAN_SENDKEY` |
-| **企业微信群机器人** | 个人微信绑定企业微信插件接收群通知 | 在企业微信外部/内部群添加「群机器人」→ 复制 **Webhook 地址** | `WECOM_WEBHOOK_URL` |
+| **WxPusher 极简推送**（最省事） | 免创建应用，微信/App 直接收 Markdown 卡片 | 扫码获取以 `SPT_` 开头的极简推送令牌（[官方说明](https://wxpusher.zjiecode.com/docs/#/?id=spt)） | `WXPUSHER_SPT` |
+| **WxPusher 标准模式** | 微信公众号服务号卡片推送（支持多人/主题） | 登录 [WxPusher 后台](https://wxpusher.zjiecode.com/admin/) 创建应用拿 `AT_xxx`，扫码关注拿 `UID_xxx` | `WXPUSHER_APP_TOKEN` 与 `WXPUSHER_UIDS` |
+| **自建 wxpush**（Cloudflare Workers） | 已部署开源 `wxpush` 微信公众号模板推送 | 准备你的 Worker 地址（如 `https://xxx.workers.dev`）与 `API_TOKEN` | `WXPUSH_URL` 与 `WXPUSH_TOKEN` |
+| **PushPlus** | 个人微信直接收公众号卡片 | 微信扫码登录 [pushplus.plus](https://www.pushplus.plus/) → 复制 **Token** | `PUSHPLUS_TOKEN` |
+| **Server酱** | 个人微信服务号 / 企业微信应用 | 登录 [sct.ftqq.com](https://sct.ftqq.com/) → 复制 **SendKey** | `SERVERCHAN_SENDKEY` |
+| **企业微信群机器人** | 个人微信绑定企业微信插件接收群通知 | 在企业微信群添加「群机器人」→ 复制 **Webhook 地址** | `WECOM_WEBHOOK_URL` |
 
 ---
 
@@ -44,7 +47,7 @@ git init
 git branch -M main
 git add .
 git commit -m "feat: 初始化中国银行新上理财产品监控订阅"
-git remote add origin https://github.com/<你的GitHub用户名>/boc-wealth-monitor.git
+git remote add origin https://github.com/WiING1997/boc-wealth-monitor.git
 git push -u origin main
 ```
 
