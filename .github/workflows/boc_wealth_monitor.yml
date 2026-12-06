@@ -1,0 +1,71 @@
+name: 中国银行新上理财产品订阅提醒
+
+on:
+  schedule:
+    # 每小时第 8 分钟自动执行一次（避开整点 00 分的 GitHub 全球排队高峰，同时第一时间捕获整点上架新品）
+    - cron: '8 * * * *'
+
+  workflow_dispatch:
+    inputs:
+      force_test_push:
+        description: '强制发送微信测试推送（即使当前无新增产品，也推送最新上架产品预览）'
+        required: false
+        type: boolean
+        default: true
+
+# 赋予工作流向仓库写回 data/seen_products.json 的权限（无需手动去仓库设置开启写权限）
+permissions:
+  contents: write
+
+concurrency:
+  group: boc-wealth-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 检出仓库代码与历史已读状态
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 3.12 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 巡检中国银行最新理财产品并推送微信提醒
+        id: monitor
+        env:
+          # 微信推送通道密钥（在仓库 Settings -> Secrets and variables -> Actions -> Secrets 中任选其一配置即可）
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+
+          # 可选筛选条件（如需启用，可在 Actions -> Variables 中添加对应变量，默认留空即监控全部个人理财新品）
+          ONLY_CNY: ${{ vars.ONLY_CNY }}
+          ONLY_PUBLIC: ${{ vars.ONLY_PUBLIC }}
+          ONLY_BOC_SELF: ${{ vars.ONLY_BOC_SELF }}
+          MAX_RISK_LEVEL: ${{ vars.MAX_RISK_LEVEL }}
+          KEYWORDS_INCLUDE: ${{ vars.KEYWORDS_INCLUDE }}
+          KEYWORDS_EXCLUDE: ${{ vars.KEYWORDS_EXCLUDE }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_test_push }}" = "true" ]; then
+            EXTRA_ARGS="--force-test-push"
+          fi
+          python src/monitor.py $EXTRA_ARGS
+
+      - name: 持久化新增理财产品记录（仅当有新产品时提交）
+        if: steps.monitor.outputs.should_commit == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/seen_products.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(data): 记录新增中行理财产品 (${{ steps.monitor.outputs.new_count }} 款)"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          fi
