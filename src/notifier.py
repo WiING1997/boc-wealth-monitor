@@ -127,7 +127,10 @@ def send_wxpusher_spt(spt_raw: str, title: str, markdown_body: str) -> str:
     res = _http_post_json("https://wxpusher.zjiecode.com/api/send/message/simple-push", payload)
     if res.get("code") != 1000 and not res.get("success"):
         raise RuntimeError(f"WxPusher 极简推送返回异常: {res}")
-    return "WxPusher (极简推送 SPT) 推送成功"
+    items = res.get("data") if isinstance(res.get("data"), list) else []
+    if items and not any(it.get("code") == 1000 for it in items if isinstance(it, dict)):
+        raise RuntimeError(f"WxPusher 极简推送投递失败: {items}")
+    return f"WxPusher (极简推送 SPT) 推送成功: {items or res.get('msg')}"
 
 
 def send_wxpusher_app(app_token: str, uids_raw: str, topic_ids_raw: str, title: str, markdown_body: str) -> str:
@@ -156,7 +159,11 @@ def send_wxpusher_app(app_token: str, uids_raw: str, topic_ids_raw: str, title: 
     res = _http_post_json("https://wxpusher.zjiecode.com/api/send/message", payload)
     if res.get("code") != 1000 and not res.get("success"):
         raise RuntimeError(f"WxPusher 标准推送返回异常: {res}")
-    return f"WxPusher (标准模式) 推送成功 (目标数: {len(uids) + len(topic_ids)})"
+    items = res.get("data") if isinstance(res.get("data"), list) else []
+    if items and not any(it.get("code") == 1000 for it in items if isinstance(it, dict)):
+        raise RuntimeError(f"WxPusher 投递被拒（请确认手机已扫码关注你刚创建的专属应用二维码）: {items}")
+    statuses = ", ".join(f"{it.get('uid') or it.get('topicId')}:{it.get('status')}" for it in items if isinstance(it, dict))
+    return f"WxPusher (标准模式) 接口已受理 [{statuses or 'OK'}]"
 
 
 def send_selfhosted_wxpush(base_url: str, api_token: str, title: str, markdown_body: str) -> str:
