@@ -600,6 +600,76 @@ def render_wechat_markdown(products: List[dict], is_initial: bool = False, is_te
     return title, "\n---\n".join(cards)
 
 
+def render_target_date_markdown(
+    target_date: str,
+    matched_filtered: List[dict],
+    matched_other: List[dict],
+) -> Tuple[str, str]:
+    """按指定开售日期生成专项检索报告卡片。"""
+    now_str = now_beijing().strftime("%Y-%m-%d %H:%M")
+    max_lockup = get_max_lockup_days()
+    grouped_ok = group_share_classes(matched_filtered)
+    grouped_other = group_share_classes(matched_other)
+
+    total_found = len(grouped_ok) + len(grouped_other)
+    title = f"🔎 中行 {target_date} 新发理财检索（共 {total_found} 款，≤{max_lockup}天 {len(grouped_ok)} 款）"
+
+    intro_lines = [
+        f"> ⏰ **检索时间**：{now_str} (北京时间)",
+        f"> 📅 **目标开售日**：**{target_date}**",
+        f"> 📊 **检索结果**：当日新开售共 **{total_found}** 款个人理财；其中符合 **≤{max_lockup}天** 短期筛选条件 **{len(grouped_ok)}** 款，超期产品 **{len(grouped_other)}** 款。",
+    ]
+    if not grouped_ok:
+        intro_lines.append(
+            "> 💡 *提示：银行工作日新发短期理财通常在上午 08:30–09:30 集中挂网，后续整点巡检一旦发现将自动为您推送。*"
+        )
+
+    sections: List[str] = ["\n".join(intro_lines)]
+
+    def _format_group_list(groups: List[dict], section_header: str) -> str:
+        out = [f"## {section_header}"]
+        for idx, g in enumerate(groups, start=1):
+            tag = "🔴 中银自营" if g["is_boc_self"] else f"🔵 中行代销 · {g['issuer_short']}"
+            private_badge = " · `私募/合格投资者`" if (g["fundraising_type"] == "私募" or g["qualified_only"]) else ""
+            codes_str = " / ".join(f"`{c}`" for c in g["codes"])
+            bench_str = " / ".join(g["benchmarks"]) if g["benchmarks"] else "以说明书/实时七日年化为准"
+            sale_period = g["sale_start"] or target_date
+            if g["sale_end"] and g["sale_end"] < "2090-01-01":
+                sale_period = f"{sale_period} 至 {g['sale_end']}"
+            block = [
+                f"### {idx}. {g['name']}",
+                f"- **类型机构**：{tag}{private_badge}",
+                f"- **锁定期限**：**{g['lockup_label']}**（{g['term_display']}）",
+                f"- **业绩基准**：{bench_str}",
+                f"- **风险与起点**：{g['risk_label']} ｜ {g['min_amount']} ｜ {g['currency_label']}",
+                f"- **开售日期**：{sale_period}",
+                f"- **产品代码**：{codes_str}",
+            ]
+            if g.get("detail_url"):
+                block.append(f"- **官方链接**：[查看中银理财产品详情]({g['detail_url']})")
+            out.append("\n".join(block))
+        return "\n\n".join(out)
+
+    if grouped_ok:
+        sections.append(_format_group_list(grouped_ok, f"✅ 符合 ≤{max_lockup} 天短期产品（{len(grouped_ok)} 款）"))
+    if grouped_other:
+        sections.append(
+            _format_group_list(
+                grouped_other,
+                f"📋 当日其他期限新发产品参考（{len(grouped_other)} 款，日常自动巡检已过滤）",
+            )
+        )
+    if not grouped_ok and not grouped_other:
+        sections.append(f"当前官方接口暂未查询到开售日期为 `{target_date}` 的个人理财产品。")
+
+    footer = (
+        f"💡 **购买/核验指引**：打开 **中国银行手机银行 App → 理财** 搜索上方产品代码即可查阅说明书与认购，"
+        f"或访问 [中国银行投资理财产品查询平台]({EBOC_PORTAL_URL})。"
+    )
+    sections.append(footer)
+    return title, "\n---\n".join(sections)
+
+
 def load_state(path: Path) -> dict:
     if not path.exists():
         return {"initialized": False, "updated_at": None, "seen_codes": {}}
@@ -650,6 +720,7 @@ def main() -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="仅抓取并生成预览，不发送推送也不修改状态文件")
     parser.add_argument("--force-test-push", action="store_true", help="强制推送最新上架产品以测试微信通道")
+    parser.add_argument("--target-date", default="", help="按指定开售日期(YYYY-MM-DD)专项检索并推送报告")
     parser.add_argument("--preview-count", type=int, default=8, help="首次初始化或强制测试时展示的最新产品数量")
     parser.add_argument("--preview-out", default="", help="将生成的 Markdown 消息另存到指定文件以便预览")
     args = parser.parse_args()
@@ -669,6 +740,40 @@ def main() -> int:
         f"[统计] 全量在售个人理财 {len(all_products)} 款，"
         f"符合当前筛选条件(最大锁定期={max_lockup if max_lockup > 0 else '不限'}天) {len(filtered_products)} 款。"
     )
+
+    target_date = args.target_date.strip()
+    if target_date:
+        date_all = [p for p in all_products if p.get("sale_start") == target_date]
+        filtered_codes = {p["code"] for p in filtered_products}
+        date_ok = [p for p in date_all if p["code"] in filtered_codes]
+        date_other = [p for p in date_all if p["code"] not in filtered_codes]
+        print(
+            f"[按日检索] 目标日期 {target_date}: 共找到 {len(date_all)} 个份额 "
+            f"(符合筛选 {len(date_ok)} 个，其他期限 {len(date_other)} 个)。"
+        )
+        title, md_body = render_target_date_markdown(target_date, date_ok, date_other)
+        if args.dry_run:
+            print("\n================ 按日检索推送预览 (DRY RUN) ================")
+            print(f"标题: {title}\n")
+            print(md_body)
+            print("============================================================")
+            write_github_output(should_commit=False, new_count=0)
+            return 0
+
+        channels = get_configured_channels()
+        if not channels:
+            print("[错误] 未检测到任何微信推送配置！", file=sys.stderr)
+            write_github_output(should_commit=False, new_count=0)
+            return 1
+
+        print(f"[推送中] 正在通过 {', '.join(channels)} 发送 {target_date} 专项检索通知...")
+        successes, errors = dispatch_wechat_notification(title, md_body)
+        for msg in successes:
+            print(f"  ✓ {msg}")
+        for err in errors:
+            print(f"  ✗ {err}", file=sys.stderr)
+        write_github_output(should_commit=False, new_count=0)
+        return 0 if successes else 1
 
     is_initial_run = not initialized
     new_products = [p for p in filtered_products if p["code"] not in seen_codes]

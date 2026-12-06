@@ -5,6 +5,12 @@ on:
     # 每小时第 8 分钟自动执行一次（避开整点 00 分的 GitHub 全球排队高峰，同时第一时间捕获整点上架新品）
     - cron: '8 * * * *'
 
+  push:
+    branches:
+      - main
+    paths:
+      - 'data/manual_trigger.json'
+
   workflow_dispatch:
     inputs:
       force_test_push:
@@ -12,8 +18,12 @@ on:
         required: false
         type: boolean
         default: true
+      target_date:
+        description: '可选：按指定开售日期专项检索并推送（格式 YYYY-MM-DD，如 2026-12-07）'
+        required: false
+        type: string
+        default: ''
 
-# 赋予工作流向仓库写回 data/seen_products.json 的权限（无需手动去仓库设置开启写权限）
 permissions:
   contents: write
 
@@ -38,7 +48,6 @@ jobs:
       - name: 巡检中国银行最新理财产品并推送微信提醒
         id: monitor
         env:
-          # 微信推送通道密钥（在仓库 Settings -> Secrets and variables -> Actions -> Secrets 中任选其一配置即可）
           WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
           WXPUSHER_UIDS: ${{ secrets.WXPUSHER_UIDS }}
@@ -50,7 +59,6 @@ jobs:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
 
-          # 筛选条件（已默认开启仅推送 ≤30 天短期理财；如需修改可在 Actions -> Variables 中覆盖）
           MAX_LOCKUP_DAYS: ${{ vars.MAX_LOCKUP_DAYS }}
           ONLY_CNY: ${{ vars.ONLY_CNY }}
           ONLY_PUBLIC: ${{ vars.ONLY_PUBLIC }}
@@ -60,9 +68,16 @@ jobs:
           KEYWORDS_EXCLUDE: ${{ vars.KEYWORDS_EXCLUDE }}
         run: |
           EXTRA_ARGS=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_test_push }}" = "true" ]; then
-            EXTRA_ARGS="--force-test-push"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -n "${{ inputs.target_date }}" ]; then
+              EXTRA_ARGS="--target-date ${{ inputs.target_date }}"
+            elif [ "${{ inputs.force_test_push }}" = "true" ]; then
+              EXTRA_ARGS="--force-test-push"
+            fi
+          elif [ "${{ github.event_name }}" = "push" ] && [ -f "data/manual_trigger.json" ]; then
+            EXTRA_ARGS=$(python -c "import json; d=json.load(open('data/manual_trigger.json', encoding='utf-8')); print(f'--target-date {d[\"target_date\"]}' if d.get('target_date') else ('--force-test-push' if d.get('force_test_push') else ''))")
           fi
+          echo "Running: python src/monitor.py $EXTRA_ARGS"
           python src/monitor.py $EXTRA_ARGS
 
       - name: 持久化新增理财产品记录（仅当有新产品时提交）
